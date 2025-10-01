@@ -1,0 +1,2 @@
+class ZoningCodeCollector:
+    pass
