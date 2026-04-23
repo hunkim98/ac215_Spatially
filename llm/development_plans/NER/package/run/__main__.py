@@ -4,6 +4,7 @@ Training script for NER model.
 Supports loading training data from either local files or GCS storage.
 """
 import sys
+import json
 import logging
 from trainer.train import Trainer
 from pathlib import Path
@@ -58,6 +59,34 @@ def main():
             default="nlpaueb/legal-bert-base-uncased",
             required=False
         ),
+        "downsample_no_entities": SmartArgItem(
+            flags=["--downsample-no-entities"],
+            prompt="Fraction of NO_ENTITIES chunks to keep (1.0 = keep all, 0.15 = keep 15%)",
+            arg_type=float,
+            default=0.15,
+            required=False
+        ),
+        "stratify": SmartArgItem(
+            flags=["--stratify"],
+            prompt="Use stratified train/val split by rarest entity type (true/false)",
+            arg_type=bool,
+            default=True,
+            required=False
+        ),
+        "class_weighted_loss": SmartArgItem(
+            flags=["--class-weighted-loss"],
+            prompt="Down-weight the 'O' label in CE loss to 0.1 (true) vs uniform (false)",
+            arg_type=bool,
+            default=True,
+            required=False
+        ),
+        "use_fixed_test": SmartArgItem(
+            flags=["--use-fixed-test"],
+            prompt="Use the fixed document-level test split (package/config/fixed_test_docs.json)",
+            arg_type=bool,
+            default=False,
+            required=False
+        ),
     }
 
     # Parse arguments
@@ -79,12 +108,29 @@ def main():
     # Initialize trainer
     trainer = Trainer(device=None, model_name=args["model_name"])
 
+    # Load fixed test docs if requested
+    fixed_test_docs = None
+    if args.get("use_fixed_test"):
+        fixed_test_path = Path(__file__).resolve().parent.parent / "config" / "fixed_test_docs.json"
+        if not fixed_test_path.exists():
+            raise FileNotFoundError(
+                f"--use-fixed-test requested but {fixed_test_path} not found. "
+                f"Run scripts/build_test_split.py first."
+            )
+        with open(fixed_test_path) as f:
+            fixed_test_docs = json.load(f)["test_doc_blobs"]
+        print(f"🔒 Using fixed test set with {len(fixed_test_docs)} documents")
+
     # Train the model
     trainer.train(
         batch_size=args["batch_size"],
         epochs=args["epochs"],
         learning_rate=args["learning_rate"],
         json_path=Path(args["json_path"]) if args["json_path"] else None,
+        downsample_no_entities=args["downsample_no_entities"],
+        use_stratification=args["stratify"],
+        class_weighted_loss=args["class_weighted_loss"],
+        fixed_test_docs=fixed_test_docs,
     )
 
     import os

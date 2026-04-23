@@ -1,0 +1,74 @@
+{
+  "seed": 42,
+  "test_doc_blobs": [
+    "development_plans/ner_training_data/43",
+    "development_plans/ner_training_data/47",
+    "development_plans/ner_training_data/52",
+    "development_plans/ner_training_data/53",
+    "development_plans/ner_training_data/55",
+    "development_plans/ner_training_data/71"
+  ],
+  "per_doc_entity_counts": {
+    "development_plans/ner_training_data/43": {
+      "ARTICLE_REFERENCE": 6,
+      "CONSTRUCTION_DETAILS": 14,
+      "LOCATION_CONTEXT": 3,
+      "EXPECTED_IMPACT": 4,
+      "ZONING_DISTRICT": 2,
+      "ZONING_RELIEF": 4
+    },
+    "development_plans/ner_training_data/47": {
+      "ARTICLE_REFERENCE": 90,
+      "CONSTRUCTION_DETAILS": 88,
+      "PROPERTY_USAGE": 33,
+      "LOCATION_CONTEXT": 14,
+      "ZONING_DISTRICT": 20,
+      "EXPECTED_IMPACT": 18,
+      "ZONING_RELIEF": 4
+    },
+    "development_plans/ner_training_data/52": {
+      "ARTICLE_REFERENCE": 33,
+      "CONSTRUCTION_DETAILS": 29,
+      "LOCATION_CONTEXT": 44,
+      "ZONING_DISTRICT": 6,
+      "PROPERTY_USAGE": 2,
+      "EXPECTED_IMPACT": 13,
+      "ZONING_RELIEF": 2
+    },
+    "development_plans/ner_training_data/53": {
+      "PROPERTY_USAGE": 2,
+      "LOCATION_CONTEXT": 41,
+      "ARTICLE_REFERENCE": 52,
+      "CONSTRUCTION_DETAILS": 18,
+      "EXPECTED_IMPACT": 14,
+      "ZONING_DISTRICT": 16,
+      "ZONING_RELIEF": 3
+    },
+    "development_plans/ner_training_data/55": {
+      "ARTICLE_REFERENCE": 57,
+      "LOCATION_CONTEXT": 17,
+      "CONSTRUCTION_DETAILS": 12,
+      "PROPERTY_USAGE": 2,
+      "EXPECTED_IMPACT": 5,
+      "ZONING_DISTRICT": 11,
+      "ZONING_RELIEF": 9
+    },
+    "development_plans/ner_training_data/71": {
+      "LOCATION_CONTEXT": 18,
+      "CONSTRUCTION_DETAILS": 11,
+      "ARTICLE_REFERENCE": 13,
+      "ZONING_DISTRICT": 5,
+      "EXPECTED_IMPACT": 10,
+      "PROPERTY_USAGE": 1
+    }
+  },
+  "test_set_totals": {
+    "ARTICLE_REFERENCE": 251,
+    "LOCATION_CONTEXT": 137,
+    "CONSTRUCTION_DETAILS": 172,
+    "PROPERTY_USAGE": 40,
+    "EXPECTED_IMPACT": 64,
+    "ZONING_DISTRICT": 60,
+    "ZONING_RELIEF": 22
+  }
+}

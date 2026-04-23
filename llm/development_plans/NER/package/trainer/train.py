@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Tuple, List
 from utils.gcp_storage import GCPStorage
 import os
 from transformers import (
@@ -7,7 +7,7 @@ from transformers import (
     AutoModelForTokenClassification,
     DataCollatorForTokenClassification,
 )
-from config.labels import NER_LABELS
+from config.labels import NER_LABELS, BASE_ENTITY_TYPES
 from datasets import Dataset
 import json
 import torch
@@ -16,6 +16,12 @@ from torch.optim import AdamW
 from tqdm.auto import tqdm
 import wandb
 from datetime import datetime
+from seqeval.metrics import (
+    precision_score as seq_precision_score,
+    recall_score as seq_recall_score,
+    f1_score as seq_f1_score,
+    classification_report as seq_classification_report,
+)
 
 
 class Trainer:
@@ -72,54 +78,74 @@ class Trainer:
         """
         return "development_plans/ner_training_data/"
     
-    def import_gcs_annotation_data(self) -> Dataset:
-        """
-        Import the annotation data from GCS and combine all JSON files into a single dataset.
-        Returns a Hugging Face Dataset with tokens and labels.
-        """
+    def _transform_ls_entry(self, json_data):
+        """Normalize a Label Studio JSON object into a list of entries in the
+        format `import_label_studio_data_from_json_data` expects."""
+        entries = []
+        if isinstance(json_data, dict) and "task" in json_data and "result" in json_data:
+            entries.append({
+                "data": json_data["task"]["data"],
+                "annotations": [{"result": json_data["result"]}]
+            })
+        elif isinstance(json_data, list):
+            for item in json_data:
+                if isinstance(item, dict) and "task" in item and "result" in item:
+                    entries.append({
+                        "data": item["task"]["data"],
+                        "annotations": [{"result": item["result"]}]
+                    })
+                else:
+                    entries.append(item)
+        else:
+            entries.append(json_data)
+        return entries
+
+    def _download_gcs_annotations_by_file(self):
+        """Download every annotation file and return a dict {gcs_blob_name: [entries]}."""
         print("📥 Downloading annotation files from GCS...")
         files = self.gcp_storage.list_files(self.label_studio_annotation_gcs_storage_path())
-
+        files = [f for f in files if not f.endswith("/")]
         if not files:
             raise ValueError(f"No files found in GCS path: {self.label_studio_annotation_gcs_storage_path()}")
 
-        print(f"Found {len(files)} JSON files in GCS")
+        per_file = {}
+        for file in tqdm(files, desc="Downloading GCS annotations"):
+            blob = self.gcp_storage.get_blob(file)
+            data = json.loads(blob.download_as_text())
+            per_file[file] = self._transform_ls_entry(data)
+        print(f"✅ Downloaded {len(per_file)} files, {sum(len(v) for v in per_file.values())} entries")
+        return per_file
 
-        all_json_data = []
-        for file in files:
-            print(f"  - Downloading {file}")
-            json_blob = self.gcp_storage.get_blob(file)
-            json_data = json.loads(json_blob.download_as_text())
-
-            # Transform Label Studio annotation object to expected format
-            # Input format: {"id": X, "result": [...], "task": {"data": {"text": "..."}}}
-            # Expected format: {"data": {"text": "..."}, "annotations": [{"result": [...]}]}
-            if isinstance(json_data, dict) and "task" in json_data and "result" in json_data:
-                transformed = {
-                    "data": json_data["task"]["data"],
-                    "annotations": [{"result": json_data["result"]}]
-                }
-                all_json_data.append(transformed)
-            elif isinstance(json_data, list):
-                # If it's a list, transform each item
-                for item in json_data:
-                    if isinstance(item, dict) and "task" in item and "result" in item:
-                        transformed = {
-                            "data": item["task"]["data"],
-                            "annotations": [{"result": item["result"]}]
-                        }
-                        all_json_data.append(transformed)
-                    else:
-                        # Assume it's already in the correct format
-                        all_json_data.append(item)
-            else:
-                # Assume it's already in the correct format
-                all_json_data.append(json_data)
-
-        print(f"✅ Downloaded {len(all_json_data)} annotation entries from {len(files)} files")
-
-        # Process all the combined data
+    def import_gcs_annotation_data(self) -> Dataset:
+        """Backwards-compat: returns a single dataset spanning every annotation file."""
+        per_file = self._download_gcs_annotations_by_file()
+        all_json_data = [entry for entries in per_file.values() for entry in entries]
         return self.import_label_studio_data_from_json_data(all_json_data)
+
+    def import_gcs_annotation_data_with_test_split(self, test_doc_blobs):
+        """
+        Download annotations from GCS and split at the document (file) level.
+
+        Args:
+            test_doc_blobs: set/list of GCS blob names that should be held out as test.
+        Returns:
+            (train_dataset, test_dataset) — each preprocessed into token/label Datasets.
+        """
+        per_file = self._download_gcs_annotations_by_file()
+        test_set = set(test_doc_blobs)
+        missing = test_set - set(per_file.keys())
+        if missing:
+            raise ValueError(f"Fixed-test docs not found in GCS: {sorted(missing)}")
+
+        train_entries, test_entries = [], []
+        for file, entries in per_file.items():
+            target = test_entries if file in test_set else train_entries
+            target.extend(entries)
+
+        print(f"📊 Doc-level split: {len(per_file) - len(test_set)} train docs, {len(test_set)} test docs")
+        train_ds = self.import_label_studio_data_from_json_data(train_entries)
+        test_ds = self.import_label_studio_data_from_json_data(test_entries)
+        return train_ds, test_ds
     
             
     def import_label_studio_data_from_single_json(
@@ -366,6 +392,43 @@ class Trainer:
         tokenized["labels"] = all_label_ids
         return tokenized
 
+    def _downsample_no_entity_chunks(self, dataset: Dataset, keep_fraction: float) -> Dataset:
+        """Return dataset with NO_ENTITIES chunks downsampled to keep_fraction."""
+        if keep_fraction >= 1.0:
+            return dataset
+        print(f"🎲 Downsampling NO_ENTITIES chunks (keeping {keep_fraction * 100:.0f}%)...")
+        has_entities = []
+        for example in tqdm(dataset, desc="Scanning chunks for entities"):
+            labels = example["labels"]
+            has_entities.append(any(lbl != self.NULL_LABEL for lbl in labels))
+        num_with = sum(has_entities)
+        num_without = len(has_entities) - num_with
+        print(f"   Before: {len(dataset)} chunks ({num_with} with, {num_without} without)")
+
+        import random as _random
+        rng = _random.Random(42)
+        keep_idx = []
+        for i, has_ent in enumerate(has_entities):
+            if has_ent or rng.random() < keep_fraction:
+                keep_idx.append(i)
+        dataset = dataset.select(keep_idx)
+        print(f"   After:  {len(dataset)} chunks (removed {num_without - (len(keep_idx) - num_with)} no-entity chunks)")
+        return dataset
+
+    def prepare_train_and_test_data(self, test_doc_blobs, downsample_no_entities: float = 1.0):
+        """
+        Document-level split: given fixed test doc blob names, return
+        (train_tokenized, test_tokenized) Datasets ready for training.
+        Downsampling only applies to training data.
+        """
+        print("🧩 Preparing train/test data with fixed test split...")
+        train_ds, test_ds = self.import_gcs_annotation_data_with_test_split(test_doc_blobs)
+        train_ds = self._downsample_no_entity_chunks(train_ds, downsample_no_entities)
+        train_tok = train_ds.map(self.add_labels_in_model_format, batched=True)
+        test_tok = test_ds.map(self.add_labels_in_model_format, batched=True)
+        print(f"✅ Train: {len(train_tok)} chunks | Test: {len(test_tok)} chunks (fixed)")
+        return train_tok, test_tok
+
     def prepare_model_input_data(self, json_path: Path = None, downsample_no_entities: float = 0.15) -> Dataset:
         """
         Full preprocessing pipeline:
@@ -394,7 +457,7 @@ class Trainer:
 
             # Identify which examples have no entities
             has_entities = []
-            for example in dataset:
+            for example in tqdm(dataset, desc="Scanning chunks for entities"):
                 labels = example["labels"]
                 # Check if any label is not "O"
                 has_any_entity = any(label != self.NULL_LABEL for label in labels)
@@ -474,7 +537,7 @@ class Trainer:
 
         return stratification_labels
 
-    def train(self, batch_size=8, epochs=3, learning_rate=2e-5, json_path=None, downsample_no_entities=0.15):
+    def train(self, batch_size=8, epochs=3, learning_rate=2e-5, json_path=None, downsample_no_entities=0.15, use_stratification=True, class_weighted_loss=True, fixed_test_docs=None):
         """
         Train the NER model with automatic Weights & Biases tracking.
 
@@ -483,53 +546,73 @@ class Trainer:
             epochs: Number of training epochs
             learning_rate: Learning rate for optimizer
             json_path: Optional path to local JSON file. If None, loads from GCS storage.
-            downsample_no_entities: Fraction of NO_ENTITIES chunks to keep (0.15 = keep 15%, remove 85%)
+            downsample_no_entities: Fraction of NO_ENTITIES chunks to keep (0.15 = keep 15%, remove 85%, 1.0 = keep all)
+            use_stratification: If True, split train/val stratified by rarest entity type; if False, random split
+            class_weighted_loss: If True, weight the NULL/O label at 0.1x in CE loss; if False, uniform weights (baseline)
+            fixed_test_docs: Optional list of GCS blob names to hold out as a fixed test set. When provided,
+                             docs are split at the document level before chunking and the model is also evaluated
+                             on the fixed test each epoch (logged under test/*). Best-val checkpoint is tracked
+                             and its test metrics reported as test/best_*.
         """
-        # Split the dataset into training and validation sets
-        dataset = self.prepare_model_input_data(json_path=json_path, downsample_no_entities=downsample_no_entities)
-
-        # Create stratification labels (one label per entity type, prioritizing rare entities)
-        print("🔀 Creating stratified split by rarest entity type...")
-        stratification_labels = self._create_stratification_labels(dataset)
-
-        from collections import Counter
-        from datasets import ClassLabel
-
-        strat_counts = Counter(stratification_labels)
-        print(f"📊 Stratification by entity type:")
-        for label, count in sorted(strat_counts.items(), key=lambda x: x[1]):
-            print(f"   - {label}: {count} examples")
-
-        # Convert to ClassLabel format (required by HuggingFace)
-        unique_labels = sorted(set(stratification_labels))
-        label_to_id = {label: i for i, label in enumerate(unique_labels)}
-        stratification_ids = [label_to_id[label] for label in stratification_labels]
-
-        dataset = dataset.add_column("_strat_label", stratification_ids)
-        new_features = dataset.features.copy()
-        new_features["_strat_label"] = ClassLabel(names=unique_labels)
-        dataset = dataset.cast(new_features)
-
-        # Perform stratified split (with fallback for edge cases)
-        try:
-            split = dataset.train_test_split(
-                test_size=0.1,
-                stratify_by_column="_strat_label"
+        test_dataset = None
+        if fixed_test_docs is not None and len(fixed_test_docs) > 0:
+            train_pool, test_dataset = self.prepare_train_and_test_data(
+                test_doc_blobs=fixed_test_docs,
+                downsample_no_entities=downsample_no_entities,
             )
-            print("✓ Stratified split complete")
-        except ValueError as e:
-            print(f"⚠️  Stratified split failed: {e}")
-            print(f"   Falling back to random split (dataset too small for stratification)")
-            dataset = dataset.remove_columns(["_strat_label"])
-            split = dataset.train_test_split(test_size=0.1)
-            print("✓ Random split complete")
+            dataset = train_pool
+        else:
+            # Split the dataset into training and validation sets
+            dataset = self.prepare_model_input_data(json_path=json_path, downsample_no_entities=downsample_no_entities)
 
-        train_dataset = split["train"]
-        val_dataset = split["test"]
+        if use_stratification:
+            # Create stratification labels (one label per entity type, prioritizing rare entities)
+            print("🔀 Creating stratified split by rarest entity type...")
+            stratification_labels = self._create_stratification_labels(dataset)
 
-        # Remove stratification column and keep only model inputs
-        train_dataset = train_dataset.remove_columns(["_strat_label"])
-        val_dataset = val_dataset.remove_columns(["_strat_label"])
+            from collections import Counter
+            from datasets import ClassLabel
+
+            strat_counts = Counter(stratification_labels)
+            print(f"📊 Stratification by entity type:")
+            for label, count in sorted(strat_counts.items(), key=lambda x: x[1]):
+                print(f"   - {label}: {count} examples")
+
+            # Convert to ClassLabel format (required by HuggingFace)
+            unique_labels = sorted(set(stratification_labels))
+            label_to_id = {label: i for i, label in enumerate(unique_labels)}
+            stratification_ids = [label_to_id[label] for label in stratification_labels]
+
+            dataset = dataset.add_column("_strat_label", stratification_ids)
+            new_features = dataset.features.copy()
+            new_features["_strat_label"] = ClassLabel(names=unique_labels)
+            dataset = dataset.cast(new_features)
+
+            # Perform stratified split (with fallback for edge cases)
+            try:
+                split = dataset.train_test_split(
+                    test_size=0.1,
+                    stratify_by_column="_strat_label"
+                )
+                print("✓ Stratified split complete")
+            except ValueError as e:
+                print(f"⚠️  Stratified split failed: {e}")
+                print(f"   Falling back to random split (dataset too small for stratification)")
+                dataset = dataset.remove_columns(["_strat_label"])
+                split = dataset.train_test_split(test_size=0.1)
+                print("✓ Random split complete")
+
+            train_dataset = split["train"]
+            val_dataset = split["test"]
+            # Remove stratification column and keep only model inputs
+            if "_strat_label" in train_dataset.column_names:
+                train_dataset = train_dataset.remove_columns(["_strat_label"])
+                val_dataset = val_dataset.remove_columns(["_strat_label"])
+        else:
+            print("🔀 Stratification disabled — using random 90/10 split")
+            split = dataset.train_test_split(test_size=0.1, seed=42)
+            train_dataset = split["train"]
+            val_dataset = split["test"]
 
         cols_to_remove = [
             col for col in train_dataset.column_names
@@ -542,7 +625,14 @@ class Trainer:
         # ✅ Initialize wandb run with auto-generated name
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         model_short_name = self.model_name.split("/")[-1]  # e.g., "legal-bert-base-uncased"
-        run_name = f"{model_short_name}-e{epochs}-bs{batch_size}-{timestamp}"
+
+        # Descriptive tags that capture the key knobs being compared
+        strat_tag = "strat" if use_stratification else "nostrat"
+        down_tag = f"down{int(downsample_no_entities * 100)}" if downsample_no_entities < 1.0 else "full"
+        cw_tag = "cw" if class_weighted_loss else "nocw"
+        test_tag = "fixedtest" if test_dataset is not None else "randomval"
+        config_tag = f"{strat_tag}-{down_tag}-{cw_tag}-{test_tag}"
+        run_name = f"{model_short_name}-e{epochs}-bs{batch_size}-{config_tag}-{timestamp}"
 
         wandb.init(
             project="spatially-development-plans-ner",
@@ -554,13 +644,28 @@ class Trainer:
                 "learning_rate": learning_rate,
                 "train_size": len(train_dataset),
                 "val_size": len(val_dataset),
+                "test_size": len(test_dataset) if test_dataset is not None else 0,
                 "num_labels": len(self.label_to_id),
                 "labels": list(self.label_to_id.keys()),
                 "device": str(self.device),
                 "data_source": "gcs" if json_path is None else "local",
                 "downsample_no_entities": downsample_no_entities,
+                "use_stratification": use_stratification,
+                "class_weighted_loss": class_weighted_loss,
+                "null_label_weight": 0.1 if class_weighted_loss else 1.0,
+                "fixed_test": test_dataset is not None,
+                "config_tag": config_tag,
             },
-            tags=["ner", "development-plans", "token-classification", "spatially"]
+            tags=[
+                "ner",
+                "development-plans",
+                "token-classification",
+                "spatially",
+                strat_tag,
+                down_tag,
+                cw_tag,
+                test_tag,
+            ],
         )
 
         print(f"📊 B:")
@@ -586,6 +691,17 @@ class Trainer:
         val_loader = DataLoader(
             val_dataset, batch_size=batch_size, shuffle=False, collate_fn=data_collator
         )
+        test_loader = None
+        if test_dataset is not None:
+            cols_to_remove = [
+                col for col in test_dataset.column_names
+                if col not in ["input_ids", "attention_mask", "labels"]
+            ]
+            if cols_to_remove:
+                test_dataset = test_dataset.remove_columns(cols_to_remove)
+            test_loader = DataLoader(
+                test_dataset, batch_size=batch_size, shuffle=False, collate_fn=data_collator
+            )
 
         # optimizer
         optimizer = AdamW(self.model.parameters(), lr=learning_rate)
@@ -593,28 +709,21 @@ class Trainer:
         device = self.device
 
         # ============================
-        # 🔧 Class-weighted loss
+        # 🔧 Class-weighted loss (optional)
         # ============================
-        #
-        # Even after downsampling NO_ENTITIES chunks, most tokens are still "O".
-        # This makes the model biased towards predicting "O" for everything.
-        #
-        # To counter this, we:
-        # - Use a class-weighted CrossEntropyLoss
-        # - Down-weight the "O" class so entity labels get higher gradient signal
-        #
-        # NOTE: We compute weights purely from label mappings here:
-        #  - All entity labels = weight 1.0
-        #  - "O" label         = weight 0.1 (configurable if needed)
+        # When enabled: down-weight the "O" label so entity labels get more
+        # gradient signal. When disabled: uniform weights (baseline).
         num_labels = len(self.label_to_id)
         class_weights = torch.ones(num_labels, device=device)
         null_label_id = self.label_to_id[self.NULL_LABEL]
-        class_weights[null_label_id] = 0.1  # reduce impact of "O"
+        if class_weighted_loss:
+            class_weights[null_label_id] = 0.1
 
         loss_fn = torch.nn.CrossEntropyLoss(
             weight=class_weights,
             ignore_index=-100,  # ignore padded / special-token positions
         )
+        self._loss_fn_for_eval = loss_fn  # share with evaluate() so eval uses same weighting
 
         # Track global step for detailed logging
         global_step = 0
@@ -665,16 +774,64 @@ class Trainer:
             avg_train_loss = total_loss / len(train_loader)
             print(f"Average training loss: {avg_train_loss:.4f}")
 
-            # evaluate the model
-            avg_val_loss = self.evaluate(val_loader, device)
-            print(f"Average validation loss: {avg_val_loss:.4f}")
+            # Evaluate on val (loss + entity-level metrics)
+            avg_val_loss, val_metrics = self.evaluate(val_loader, device)
+            print(
+                f"val_loss={avg_val_loss:.4f}  "
+                f"P={val_metrics['val/precision']:.3f}  "
+                f"R={val_metrics['val/recall']:.3f}  "
+                f"F1={val_metrics['val/f1']:.3f}"
+            )
+
+            # Evaluate on fixed test if provided (the honest comparison metric)
+            test_metrics_renamed = {}
+            avg_test_loss = None
+            if test_loader is not None:
+                avg_test_loss, test_metrics = self.evaluate(test_loader, device)
+                # Rename val/* -> test/* for the fixed-test metrics
+                test_metrics_renamed = {
+                    k.replace("val/", "test/", 1): v for k, v in test_metrics.items()
+                }
+                test_metrics_renamed["test/epoch_loss"] = avg_test_loss
+                print(
+                    f"test_loss={avg_test_loss:.4f}  "
+                    f"P={test_metrics_renamed['test/precision']:.3f}  "
+                    f"R={test_metrics_renamed['test/recall']:.3f}  "
+                    f"F1={test_metrics_renamed['test/f1']:.3f}"
+                )
+
+            # Track the best-val epoch and record test metrics at that epoch
+            if not hasattr(self, "_best_val_loss") or avg_val_loss < self._best_val_loss:
+                self._best_val_loss = avg_val_loss
+                self._best_val_epoch = epoch + 1
+                self._best_test_metrics_at_best_val = dict(test_metrics_renamed)
 
             # Log epoch metrics
             wandb.log({
                 "train/epoch_loss": avg_train_loss,
                 "val/epoch_loss": avg_val_loss,
                 "epoch": epoch + 1,
+                **val_metrics,
+                **test_metrics_renamed,
             }, step=global_step)
+
+        # Headline numbers: test metrics at the best-val-loss checkpoint
+        if hasattr(self, "_best_val_epoch") and self._best_test_metrics_at_best_val:
+            print(
+                f"\n🏁 Best-val epoch: {self._best_val_epoch}  "
+                f"(val_loss={self._best_val_loss:.4f}). "
+                f"Reporting test metrics at that epoch as headline numbers."
+            )
+            headline = {
+                f"headline/{k.replace('test/', '')}": v
+                for k, v in self._best_test_metrics_at_best_val.items()
+            }
+            headline["headline/best_val_epoch"] = self._best_val_epoch
+            headline["headline/best_val_loss"] = self._best_val_loss
+            wandb.log(headline, step=global_step)
+            for k, v in headline.items():
+                wandb.run.summary[k] = v
+                print(f"  {k}: {v}")
 
         # Save model locally, then upload to GCS if on Vertex AI
         aip_model_dir = os.environ.get("AIP_MODEL_DIR")
@@ -738,25 +895,31 @@ class Trainer:
 
         print("✅ Training completed and logged to Weights & Biases")
 
-    def evaluate(self, loader: DataLoader, device: torch.device) -> float:
+    def evaluate(self, loader: DataLoader, device: torch.device) -> Tuple[float, Dict]:
         """
-        Evaluation loop that mirrors the training loss:
-        - Uses the same class-weighted CrossEntropyLoss
+        Evaluation loop that mirrors the training loss AND computes entity-level metrics.
+
+        - Uses the same class-weighted CrossEntropyLoss for comparable val loss
         - Ignores padded positions (-100)
+        - Computes entity-level P/R/F1 via seqeval (the standard for NER),
+          plus per-entity-type F1 so class imbalance is visible in wandb.
+
+        Returns:
+            (avg_loss, metrics_dict) where metrics_dict contains
+              - val/precision, val/recall, val/f1 (micro / entity-level)
+              - val/f1/<ENTITY_TYPE> for each entity type
         """
         self.model.eval()
         total_loss = 0
 
-        # Recreate the same class-weighted criterion used in training
-        num_labels = len(self.label_to_id)
-        class_weights = torch.ones(num_labels, device=device)
-        null_label_id = self.label_to_id[self.NULL_LABEL]
-        class_weights[null_label_id] = 0.1
+        # Use the same loss fn the training loop is using (set on self before training
+        # starts). Falls back to a uniform CE if not yet set (e.g. if called standalone).
+        loss_fn = getattr(self, "_loss_fn_for_eval", None)
+        if loss_fn is None:
+            loss_fn = torch.nn.CrossEntropyLoss(ignore_index=-100)
 
-        loss_fn = torch.nn.CrossEntropyLoss(
-            weight=class_weights,
-            ignore_index=-100,
-        )
+        all_true_labels: List[List[str]] = []
+        all_pred_labels: List[List[str]] = []
 
         with torch.no_grad():
             for batch in tqdm(loader, desc="Evaluating"):
@@ -780,4 +943,40 @@ class Trainer:
                 )
                 total_loss += loss.item()
 
-        return total_loss / len(loader)
+                preds = logits.argmax(dim=-1)  # [B, T]
+                preds_cpu = preds.detach().cpu().tolist()
+                labels_cpu = labels.detach().cpu().tolist()
+
+                for pred_seq, label_seq in zip(preds_cpu, labels_cpu):
+                    true_tags: List[str] = []
+                    pred_tags: List[str] = []
+                    for p, l in zip(pred_seq, label_seq):
+                        if l == -100:
+                            continue
+                        true_tags.append(self.id_to_label.get(l, self.NULL_LABEL))
+                        pred_tags.append(self.id_to_label.get(p, self.NULL_LABEL))
+                    if true_tags:
+                        all_true_labels.append(true_tags)
+                        all_pred_labels.append(pred_tags)
+
+        avg_loss = total_loss / max(len(loader), 1)
+
+        # seqeval computes entity-level metrics (span match, not token match)
+        metrics: Dict[str, float] = {
+            "val/precision": seq_precision_score(all_true_labels, all_pred_labels, zero_division=0),
+            "val/recall": seq_recall_score(all_true_labels, all_pred_labels, zero_division=0),
+            "val/f1": seq_f1_score(all_true_labels, all_pred_labels, zero_division=0),
+        }
+
+        # Per-entity-type metrics from the classification report
+        report = seq_classification_report(
+            all_true_labels, all_pred_labels, output_dict=True, zero_division=0
+        )
+        for entity_type in BASE_ENTITY_TYPES:
+            if entity_type in report:
+                metrics[f"val/f1/{entity_type}"] = report[entity_type]["f1-score"]
+                metrics[f"val/precision/{entity_type}"] = report[entity_type]["precision"]
+                metrics[f"val/recall/{entity_type}"] = report[entity_type]["recall"]
+                metrics[f"val/support/{entity_type}"] = report[entity_type]["support"]
+
+        return avg_loss, metrics
